@@ -243,4 +243,20 @@ class QDrant {
   }
 }
 
+async function getOrCreateQdrantCollectionForWorkspace({ qdrant, baseName, workspace }) {
+  const { resolveCollectionName, requireDimensionOrThrow } = require("../../utils/dimensionGuard");
+  const { getEmbeddingMeta } = require("../../../openAi/models");
+  const { id: modelId, dim } = getEmbeddingMeta(workspace.embeddingModel || "text-embedding-ada-002");
+  const name = resolveCollectionName(baseName, modelId, dim);
+  try {
+    const info = await qdrant.getCollection(name);
+    const actual = info?.result?.config?.params?.vectors?.size;
+    requireDimensionOrThrow(actual, dim, `Qdrant:${name}`);
+  } catch {
+    await qdrant.createCollection(name, { vectors: { size: dim, distance: "Cosine" } });
+  }
+  return { name, dim, modelId };
+}
+
 module.exports.QDrant = QDrant;
+module.exports.getOrCreateQdrantCollectionForWorkspace = getOrCreateQdrantCollectionForWorkspace;

@@ -9,6 +9,13 @@ datasource db {
   url      = env("DATABASE_CONNECTION_STRING")
 }
 
+// Embedding read path enum for workspace routing
+enum EmbeddingReadPath {
+  LEGACY
+  DUAL
+  NEW
+}
+
 model users {
   id                 Int                  @id @default(autoincrement())
   email              String               @unique
@@ -77,11 +84,19 @@ model organization_workspaces {
   organization_id            Int
   createdAt                  DateTime                     @default(now())
   lastUpdatedAt              DateTime                     @default(now())
+  embeddingModel             String                       @default("text-embedding-ada-002")
+  embeddingDimension         Int                          @default(1536)
+  embeddingReadPath          EmbeddingReadPath            @default(DUAL)
+  backfillProgress           Int                          @default(0)
+  backfillCompletedAt        DateTime?
   organization               organizations                @relation(fields: [organization_id], references: [id], onDelete: Cascade)
   workspace_documents        workspace_documents[]
   document_vectors           document_vectors[]
   organization_rag_tests     organization_rag_tests[]
   organization_rag_test_runs organization_rag_test_runs[]
+
+  @@index([embeddingModel, embeddingDimension])
+  @@index([embeddingReadPath])
 }
 
 model workspace_documents {

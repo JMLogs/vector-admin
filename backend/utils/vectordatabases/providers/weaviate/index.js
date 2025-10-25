@@ -350,7 +350,7 @@ class Weaviate {
           cacheInfo.push({
             vectorDbId: vectorRecord.id,
             values: vector,
-            metadata: vectorRecord.payload,
+            metadata: vectorRecord.properties,
           });
         }
       } else {
@@ -443,4 +443,28 @@ class Weaviate {
   }
 }
 
+async function getOrCreateWeaviateClassForWorkspace({ client, baseName, workspace }) {
+  const { resolveCollectionName } = require("../../utils/dimensionGuard");
+  const { getEmbeddingMeta } = require("../../../openAi/models");
+  const { id: modelId, dim } = getEmbeddingMeta(workspace.embeddingModel || "text-embedding-ada-002");
+  const className = resolveCollectionName(baseName, modelId, dim).replace(/[^A-Za-z0-9_]/g, "_").slice(0, 63);
+
+  const schema = await client.schema.getter().do();
+  const exists = schema?.classes?.some?.((c) => c.class === className);
+  if (!exists) {
+    await client.schema.classCreator().withClass({
+      class: className,
+      vectorizer: "none",
+      vectorIndexType: "hnsw",
+      description: `Embeddings for ${modelId} (${dim})`,
+      properties: [
+        { name: "docId", dataType: ["text"] },
+        { name: "meta", dataType: ["text"] },
+      ],
+    }).do();
+  }
+  return { className, dim, modelId };
+}
+
 module.exports.Weaviate = Weaviate;
+module.exports.getOrCreateWeaviateClassForWorkspace = getOrCreateWeaviateClassForWorkspace;

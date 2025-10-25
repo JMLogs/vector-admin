@@ -303,4 +303,15 @@ class Chroma {
   }
 }
 
+// Helper: ensure model-scoped collection exists
+async function getOrCreateChromaCollectionForWorkspace({ client, baseName, workspace }) {
+  const { resolveCollectionName } = require("../../utils/dimensionGuard");
+  const { getEmbeddingMeta } = require("../../../openAi/models");
+  const { id: modelId, dim } = getEmbeddingMeta(workspace.embeddingModel || "text-embedding-ada-002");
+  const name = resolveCollectionName(baseName, modelId, dim);
+  const collection = await client.getOrCreateCollection({ name, metadata: { dimension: dim, model: modelId } });
+  return { name, collection, dim, modelId };
+}
+
 module.exports.Chroma = Chroma;
+module.exports.getOrCreateChromaCollectionForWorkspace = getOrCreateChromaCollectionForWorkspace;

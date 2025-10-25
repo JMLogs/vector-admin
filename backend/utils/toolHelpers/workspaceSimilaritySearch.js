@@ -6,6 +6,7 @@ const { OrganizationWorkspace } = require("../../models/organizationWorkspace");
 const { reqBody } = require("../http");
 const { selectConnector } = require("../vectordatabases/providers");
 const { promptToVector } = require("./utils");
+const { resolveWorkspaceReadTargets, assertCrossWorkspaceCompatibility } = require("./workspaceCollectionRouter");
 
 async function workspaceSimilaritySearch(user, request, response) {
   const { orgSlug } = request.params;
@@ -57,8 +58,11 @@ async function workspaceSimilaritySearch(user, request, response) {
   }
 
   const vectorDb = selectConnector(connector);
+  // Ensure compatibility (single workspace is always compatible, but future multi-select paths can reuse this)
+  assertCrossWorkspaceCompatibility([workspace]);
+  const { readTargetName } = resolveWorkspaceReadTargets({ baseName: workspace.fname, workspace });
   const searchResults = await vectorDb.similarityResponse(
-    workspace.fname,
+    readTargetName,
     queryVector,
     topK
   );

@@ -420,4 +420,23 @@ class Pinecone {
   }
 }
 
+async function getOrCreatePineconeIndexForWorkspace({ pc, baseName, workspace }) {
+  const { resolveCollectionName, requireDimensionOrThrow } = require("../../utils/dimensionGuard");
+  const { getEmbeddingMeta } = require("../../../openAi/models");
+  const { id: modelId, dim } = getEmbeddingMeta(workspace.embeddingModel || "text-embedding-ada-002");
+  const indexName = resolveCollectionName(baseName, modelId, dim);
+  const list = await pc.listIndexes();
+  const found = list.indexes?.find?.((i) => i.name === indexName);
+  if (!found) {
+    await pc.createIndex({ name: indexName, dimension: dim, metric: "cosine", spec: { pod: { pods: 1, replicas: 1, shards: 1, podType: "p1.x1" } } });
+  } else {
+    try {
+      const desc = await pc.describeIndex({ name: indexName });
+      requireDimensionOrThrow(desc?.dimension, dim, `Pinecone:${indexName}`);
+    } catch {}
+  }
+  return { name: indexName, index: pc.index(indexName), dim, modelId };
+}
+
 module.exports.Pinecone = Pinecone;
+module.exports.getOrCreatePineconeIndexForWorkspace = getOrCreatePineconeIndexForWorkspace;
