@@ -1,51 +1,37 @@
 const { DocumentVectors } = require("../../../models/documentVectors");
-const {
-  OrganizationConnection,
-} = require("../../../models/organizationConnection");
-const { SystemSettings } = require("../../../models/systemSettings");
+const { OrganizationConnection } = require("../../../models/organizationConnection");
 const { WorkspaceDocument } = require("../../../models/workspaceDocument");
-const { OpenAi } = require("../../openAi");
+const { embedTextForWorkspace } = require("../../openAi");
 const { selectConnector } = require("../../vectordatabases/providers");
+const { resolveWorkspaceReadTargets } = require("../../toolHelpers/workspaceCollectionRouter");
 
 async function semanticSearch(workspace, query) {
-  const connector = await OrganizationConnection.get({
-    organization_id: Number(workspace.organization_id),
-  });
-  if (!connector)
-    return { documents: [], error: "No connector found for org." };
+  const connector = await OrganizationConnection.get({ organization_id: Number(workspace.organization_id) });
+  if (!connector) return { documents: [], error: "No connector found for org." };
 
-  const openAiKey = (await SystemSettings.get({ label: "open_ai_api_key" }))
-    ?.value;
-  if (!openAiKey)
-    return { documents: [], error: "No OpenAI key available to embed query." };
+  // Embed using the workspace's configured model; keep response shape
+  let queryVector = null; let err = null;
+  try {
+    const { vector } = await embedTextForWorkspace({ workspace, input: query });
+    queryVector = vector;
+  } catch (e) {
+    err = e?.message || String(e);
+  }
+  if (err || !Array.isArray(queryVector)) return { documents: [], error: err || "Failed to embed query." };
 
   const vectorDb = selectConnector(connector);
-  const openai = new OpenAi(openAiKey);
+  const { readTargetName } = resolveWorkspaceReadTargets({ baseName: workspace.fname, workspace });
 
-  const queryVector = await openai.embedTextChunk(query);
-  if (!queryVector) return { documents: [], error: "Failed to embed query." };
+  // Execute similarity search against the resolved read target
+  const searchResults = await vectorDb.similarityResponse(readTargetName, queryVector);
 
-  // Execute Similarity search for vector DB provider so we can find inferred documents.
-  const searchResults = await vectorDb.similarityResponse(
-    workspace.fname,
-    queryVector
-  );
-
-  // From similarity search we can find all document vector DB items to infer their associated
-  // document record.
-  const matchingDocumentVectors = await DocumentVectors.where({
-    vectorId: { in: searchResults?.vectorIds || [] },
-  });
+  const matchingDocumentVectors = await DocumentVectors.where({ vectorId: { in: searchResults?.vectorIds || [] } });
   const docDbIds = new Set();
   matchingDocumentVectors.forEach((record) => docDbIds.add(record.document_id));
 
-  // Do a bulk query for all unique document ids we were able to find in previous step.
   const docDbIdArray = Array.from(docDbIds);
   const documents = await WorkspaceDocument.where({ id: { in: docDbIdArray } });
-
   return { documents, error: null };
 }
 
-module.exports = {
-  semanticSearch,
-};
+module.exports = { semanticSearch };

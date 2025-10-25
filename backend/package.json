@@ -12,7 +12,9 @@
     "dev": "NODE_ENV=development nodemon --ignore storage/ --trace-warnings index.js",
     "start": "NODE_ENV=production node index.js",
     "lint": "yarn prettier --write ./endpoints ./models ./utils index.js",
-    "db:post-migrate": "node scripts/post_migrate_seed_embeddings.js"
+    "db:post-migrate": "node scripts/post_migrate_seed_embeddings.js",
+    "prisma:migrate:embeddings_v1": "prisma migrate dev --name embeddings_v1",
+    "prisma:seed:post": "node scripts/post_migrate_seed_embeddings.js"
   },
   "dependencies": {
     "@pinecone-database/pinecone": "^0.1.6",

@@ -51,3 +51,4 @@ module.exports = {
   OpenAi,
   embedTextForWorkspace,
 };
+module.exports.getEmbeddingMeta = getEmbeddingMeta;

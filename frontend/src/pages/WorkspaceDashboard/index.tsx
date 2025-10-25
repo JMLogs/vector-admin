@@ -148,6 +148,27 @@ export default function WorkspaceDashboard() {
       )}
 
       <Statistics organization={organization} workspace={workspace} />
+
+      {/* Embeddings status (read-only) */}
+      <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-4">
+        <div className="rounded-lg border border-white/10 p-3 text-white/80">
+          <div className="text-xs uppercase text-white/50">Model</div>
+          <div className="text-sm">{(workspace as any)?.embeddingModel || 'text-embedding-ada-002'}</div>
+        </div>
+        <div className="rounded-lg border border-white/10 p-3 text-white/80">
+          <div className="text-xs uppercase text-white/50">Dimension</div>
+          <div className="text-sm">{(workspace as any)?.embeddingDimension ?? 1536}</div>
+        </div>
+        <div className="rounded-lg border border-white/10 p-3 text-white/80">
+          <div className="text-xs uppercase text-white/50">Read Path</div>
+          <div className="text-sm">{(workspace as any)?.embeddingReadPath || 'DUAL'}</div>
+        </div>
+        <div className="rounded-lg border border-white/10 p-3 text-white/80">
+          <div className="text-xs uppercase text-white/50">Backfill</div>
+          <div className="text-sm">{Math.min(100, Number((workspace as any)?.backfillProgress ?? 0))}%</div>
+        </div>
+      </div>
+
       <div className="mt-4 flex w-full">
         <div className="mr-6.5 w-full">
           <DocumentsList

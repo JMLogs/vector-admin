@@ -1,95 +1,44 @@
 version: "3.9"
-
 services:
-  db-3011:
-    container_name: vectoradmin-db-3011
-    image: postgres:15
+  api:
+    build: ..
+    container_name: vectoradmin-api-3011
+    env_file:
+      - ../.env.local
     environment:
-      POSTGRES_DB: vectoradmin
-      POSTGRES_USER: vectoradmin
-      POSTGRES_PASSWORD: vectoradmin
+      - SERVER_PORT=3010
+      - NODE_ENV=production
+    command: ["node", "backend/index.js"]
+    ports: ["3010:3010"]
+    depends_on: [db]
+    volumes:
+      - vectoradmin-db-data-3011:/var/lib/postgresql/data
+
+  ui:
+    build: ..
+    container_name: vectoradmin-ui-3011
+    env_file:
+      - ../.env.local
+    environment:
+      - VITE_API_BASE=http://localhost:3010
+    command: ["yarn", "--cwd", "frontend", "preview", "--port", "3011", "--host"]
+    ports: ["3011:3011"]
+    depends_on: [api]
+
+  db:
+    image: postgres:15
+    container_name: vectoradmin-db-3011
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=vectoradmin
     volumes:
       - vectoradmin-db-data-3011:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
-      interval: 5s
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
       timeout: 5s
-      retries: 20
-
-  backend-3011:
-    container_name: vectoradmin-backend-3011
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      target: backend
-    environment:
-      NODE_ENV: development
-      PORT: 3001
-      DATABASE_URL: postgresql://vectoradmin:vectoradmin@db-3011:5432/vectoradmin
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
-      EMBEDDINGS_DEFAULT_MODEL: text-embedding-ada-002
-    depends_on:
-      db-3011:
-        condition: service_healthy
-    ports:
-      - "3010:3001"
-    volumes:
-      - ../backend:/app/backend
-      - ../workers:/app/workers
-      - ../document-processor:/app/document-processor
-      - ../docker:/app/docker
-    command: ["bash", "-lc", "node backend/index.js"]
-
-  workers-3011:
-    container_name: vectoradmin-workers-3011
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      target: workers
-    environment:
-      NODE_ENV: development
-      DATABASE_URL: postgresql://vectoradmin:vectoradmin@db-3011:5432/vectoradmin
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
-      EMBEDDINGS_DEFAULT_MODEL: text-embedding-ada-002
-    depends_on:
-      backend-3011:
-        condition: service_started
-    volumes:
-      - ../workers:/app/workers
-      - ../backend:/app/backend
-    command: ["bash", "-lc", "node workers/index.js"]
-
-  document-processor-3011:
-    container_name: vectoradmin-docproc-3011
-    build:
-      context: ..
-    environment:
-      NODE_ENV: development
-      BACKEND_URL: http://backend-3011:3001
-    depends_on:
-      backend-3011:
-        condition: service_started
-    volumes:
-      - ../document-processor:/app/document-processor
-    command: ["bash", "-lc", "python document-processor/api.py"]
-
-  frontend-3011:
-    container_name: vectoradmin-frontend-3011
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-      target: frontend
-    environment:
-      VITE_API_BASE_URL: http://localhost:3010
-      NODE_ENV: development
-    ports:
-      - "3011:3001"
-    depends_on:
-      backend-3011:
-        condition: service_started
-    volumes:
-      - ../frontend:/app/frontend
-    command: ["bash", "-lc", "yarn --cwd frontend dev --host 0.0.0.0 --port 3001"]
+      retries: 5
 
 volumes:
   vectoradmin-db-data-3011:

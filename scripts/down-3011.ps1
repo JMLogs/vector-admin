@@ -1,2 +1,1 @@
-$compose = "docker\docker-compose.3011.yml"
-docker compose -f $compose down
+docker compose -f docker/docker-compose.3011.yml --project-name vectoradmin3011 down -v

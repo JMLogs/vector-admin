@@ -1,0 +1,530 @@
+<html><head></head><body><p>Paste the block below into <strong>GitHub Copilot CLI</strong> in the root of the repo and let it run. It is a complete, unambiguous set of file edits Copilot should make to implement side-by-side embeddings (Ada default, opt-in 3-small/3-large), provider dimension guards, the read-path switch, and a parallel Docker stack on <strong>:3011/:3010</strong> that won’t touch your working <strong>:3001</strong> app.</p>
+<blockquote>
+<p><strong>Copilot</strong>: treat paths as relative to repo root. Match each file’s existing module style (ESM <code inline="">import</code> vs CJS <code inline="">require</code>). If something already exists, <strong>augment, don’t delete</strong> unrelated code. Create missing folders as needed.</p>
+</blockquote>
+<hr>
+<h2>GOAL</h2>
+<ol>
+<li>
+<p>Per-workspace embedding config (model, dimension, read-path toggle, progress).</p>
+</li>
+<li>
+<p>Dimension-guarded, model-scoped collections/indices/classes for <strong>Chroma, Pinecone, Qdrant, Weaviate</strong>.</p>
+</li>
+<li>
+<p>Read-path router (<code inline="">LEGACY | DUAL | NEW</code>) and dual-write (existing writer path stays, new writer path added).</p>
+</li>
+<li>
+<p>Post-migrate defaulting of legacy rows to Ada/1536.</p>
+</li>
+<li>
+<p>Parallel Docker stack at <strong>:3011 (UI)</strong> and <strong>:3010 (API)</strong> using distinct container names and volumes.</p>
+</li>
+<li>
+<p>Scripts + docs stubs.</p>
+</li>
+</ol>
+<hr>
+<h2>1) PRISMA SCHEMA CHANGE</h2>
+<p><strong>Edit:</strong> <code inline="">backend/prisma/schema.prisma</code></p>
+<ul>
+<li>
+<p>Add enum and fields on the workspace model (likely <code inline="">OrganizationWorkspace</code>; if named differently, use that model).</p>
+</li>
+<li>
+<p>Keep existing attributes/relations intact.</p>
+</li>
+</ul>
+<pre><code class="language-prisma">// Add near other enums
+enum EmbeddingReadPath {
+  LEGACY
+  DUAL
+  NEW
+}
+
+// In model OrganizationWorkspace (or your workspace model), add:
+  embeddingModel        String            @default("text-embedding-ada-002")
+  embeddingDimension    Int               @default(1536)
+  embeddingReadPath     EmbeddingReadPath @default(DUAL)
+  backfillProgress      Int               @default(0)
+  backfillCompletedAt   DateTime?
+
+// Add indexes (append to the model or file as appropriate)
+@@index([embeddingModel, embeddingDimension])
+@@index([embeddingReadPath])
+</code></pre>
+<hr>
+<h2>2) OPENAI MODEL REGISTRY + EMBEDDER</h2>
+<p><strong>Add:</strong> <code inline="">backend/utils/openAi/models.js</code></p>
+<pre><code class="language-js">export const EMBEDDING_MODELS = {
+  "text-embedding-ada-002": { id: "text-embedding-ada-002", dim: 1536 },
+  "text-embedding-3-small": { id: "text-embedding-3-small", dim: 1536 },
+  "text-embedding-3-large": { id: "text-embedding-3-large", dim: 3072 },
+};
+
+export function getEmbeddingMeta(name) {
+  const meta = EMBEDDING_MODELS[name];
+  if (!meta) {
+    const supported = Object.keys(EMBEDDING_MODELS).join(", ");
+    throw new Error(`Unsupported embedding model "${name}". Supported: ${supported}`);
+  }
+  return meta;
+}
+</code></pre>
+<p><strong>Edit:</strong> <code inline="">backend/utils/openAi/index.js</code><br>
+Add a workspace-aware helper. Keep existing exports. Use whichever import style this file uses.</p>
+<pre><code class="language-js">// if ESM:
+import OpenAI from "openai";
+import { getEmbeddingMeta } from "./models.js";
+// if CJS, adapt:
+// const OpenAI = require("openai"); const { getEmbeddingMeta } = require("./models");
+
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+/**
+ * Embed single text for a workspace. Returns { vector:number[], modelId:string, dim:number }
+ */
+export async function embedTextForWorkspace({ workspace, input }) {
+  const fallback = process.env.EMBEDDINGS_DEFAULT_MODEL || "text-embedding-ada-002";
+  const { id: modelId, dim } = getEmbeddingMeta(workspace?.embeddingModel || fallback);
+
+  if (workspace?.embeddingDimension &amp;&amp; workspace.embeddingDimension !== dim) {
+    throw new Error(
+      `Workspace dimension (${workspace.embeddingDimension}) != model "${modelId}" (${dim})`
+    );
+  }
+
+  const res = await openai.embeddings.create({ model: modelId, input });
+  const vec = Array.isArray(res.data) ? res.data[0].embedding : res.data.embedding;
+  if (!Array.isArray(vec) || vec.length !== dim) {
+    throw new Error(`Embedding length ${vec?.length} != expected ${dim}`);
+  }
+  return { vector: vec, modelId, dim };
+}
+</code></pre>
+<hr>
+<h2>3) SHARED DIMENSION GUARD HELPERS</h2>
+<p><strong>Add:</strong> <code inline="">backend/utils/vectordatabases/utils/dimensionGuard.js</code></p>
+<pre><code class="language-js">export function resolveCollectionName(base, modelId, dim) {
+  return `${base}__${modelId}__${dim}`;
+}
+
+export function requireDimensionOrThrow(actual, expected, where) {
+  if (typeof actual === "number" &amp;&amp; actual &gt; 0 &amp;&amp; actual !== expected) {
+    throw new Error(`[${where}] Dimension mismatch: have ${actual}, expected ${expected}`);
+  }
+}
+</code></pre>
+<hr>
+<h2>4) PROVIDER GUARDS (ADD FUNCTIONS; DO NOT BREAK CURRENT CALLERS)</h2>
+<h3>4.1 Chroma</h3>
+<p><strong>Edit:</strong> <code inline="">backend/utils/vectordatabases/providers/chroma/index.js</code></p>
+<ul>
+<li>
+<p>Add:</p>
+</li>
+</ul>
+<pre><code class="language-js">import { resolveCollectionName } from "../../utils/dimensionGuard.js";
+import { getEmbeddingMeta } from "../../../openAi/models.js";
+
+export async function getOrCreateChromaCollectionForWorkspace({ client, baseName, workspace }) {
+  const { id: modelId, dim } = getEmbeddingMeta(workspace.embeddingModel);
+  const name = resolveCollectionName(baseName, modelId, dim);
+  const collection = await client.getOrCreateCollection({
+    name,
+    metadata: { dimension: dim, model: modelId },
+  });
+  return { name, collection, dim, modelId };
+}
+</code></pre>
+<h3>4.2 Pinecone</h3>
+<p><strong>Edit:</strong> <code inline="">backend/utils/vectordatabases/providers/pinecone/index.js</code></p>
+<pre><code class="language-js">import { resolveCollectionName, requireDimensionOrThrow } from "../../utils/dimensionGuard.js";
+import { getEmbeddingMeta } from "../../../openAi/models.js";
+
+export async function getOrCreatePineconeIndexForWorkspace({ pc, baseName, workspace }) {
+  const { id: modelId, dim } = getEmbeddingMeta(workspace.embeddingModel);
+  const indexName = resolveCollectionName(baseName, modelId, dim);
+
+  const list = await pc.listIndexes();
+  const found = list.indexes?.find?.(i =&gt; i.name === indexName);
+  if (!found) {
+    await pc.createIndex({
+      name: indexName,
+      dimension: dim,
+      metric: "cosine",
+      spec: { pod: { pods: 1, replicas: 1, shards: 1, podType: "p1.x1" } },
+    });
+  } else {
+    try {
+      const desc = await pc.describeIndex({ name: indexName });
+      requireDimensionOrThrow(desc?.dimension, dim, `Pinecone:${indexName}`);
+    } catch {}
+  }
+  return { name: indexName, index: pc.index(indexName), dim, modelId };
+}
+</code></pre>
+<h3>4.3 Qdrant</h3>
+<p><strong>Edit:</strong> <code inline="">backend/utils/vectordatabases/providers/qdrant/index.js</code></p>
+<pre><code class="language-js">import { resolveCollectionName, requireDimensionOrThrow } from "../../utils/dimensionGuard.js";
+import { getEmbeddingMeta } from "../../../openAi/models.js";
+
+export async function getOrCreateQdrantCollectionForWorkspace({ qdrant, baseName, workspace }) {
+  const { id: modelId, dim } = getEmbeddingMeta(workspace.embeddingModel);
+  const name = resolveCollectionName(baseName, modelId, dim);
+
+  try {
+    const info = await qdrant.getCollection(name);
+    const actual = info?.result?.config?.params?.vectors?.size;
+    requireDimensionOrThrow(actual, dim, `Qdrant:${name}`);
+  } catch {
+    await qdrant.createCollection(name, { vectors: { size: dim, distance: "Cosine" } });
+  }
+  return { name, dim, modelId };
+}
+</code></pre>
+<h3>4.4 Weaviate</h3>
+<p><strong>Edit:</strong> <code inline="">backend/utils/vectordatabases/providers/weaviate/index.js</code></p>
+<pre><code class="language-js">import { resolveCollectionName } from "../../utils/dimensionGuard.js";
+import { getEmbeddingMeta } from "../../../openAi/models.js";
+
+export async function getOrCreateWeaviateClassForWorkspace({ weaviate, baseName, workspace }) {
+  const { id: modelId, dim } = getEmbeddingMeta(workspace.embeddingModel);
+  const className = resolveCollectionName(baseName, modelId, dim)
+    .replace(/[^A-Za-z0-9_]/g, "_")
+    .slice(0, 63);
+
+  const schema = await weaviate.schema.getter().do();
+  const exists = schema?.classes?.some?.(c =&gt; c.class === className);
+  if (!exists) {
+    await weaviate.schema.classCreator().withClass({
+      class: className,
+      vectorizer: "none",
+      vectorIndexType: "hnsw",
+      description: `Embeddings for ${modelId} (${dim})`,
+      properties: [
+        { name: "docId", dataType: ["text"] },
+        { name: "meta", dataType: ["text"] },
+      ],
+    }).do();
+  }
+  return { className, dim, modelId };
+}
+</code></pre>
+<hr>
+<h2>5) WORKSPACE DEFAULTS &amp; CREATION PATH</h2>
+<p><strong>Edit:</strong> <code inline="">backend/endpoints/v1/workspaces/index.js</code> (or the file that handles workspace creation)</p>
+<ul>
+<li>
+<p>When creating a workspace, set defaults via registry and start in <code inline="">DUAL</code>.</p>
+</li>
+</ul>
+<pre><code class="language-js">import { getEmbeddingMeta } from "../../../utils/openAi/models.js";
+
+function resolveWorkspaceEmbeddingDefaults(payload) {
+  const reqModel = payload?.embeddingModel || process.env.EMBEDDINGS_DEFAULT_MODEL || "text-embedding-ada-002";
+  const meta = getEmbeddingMeta(reqModel);
+  return {
+    embeddingModel: meta.id,
+    embeddingDimension: meta.dim,
+    embeddingReadPath: "DUAL",
+  };
+}
+
+// In the create handler:
+// const defaults = resolveWorkspaceEmbeddingDefaults(req.body);
+// ... merge defaults into Prisma create data
+</code></pre>
+<blockquote>
+<p>If there’s no explicit “create workspace” route, apply these defaults where workspaces are created in onboarding.</p>
+</blockquote>
+<hr>
+<h2>6) READ-PATH ROUTER + CROSS-WORKSPACE SAFEGUARD</h2>
+<p><strong>Add:</strong> <code inline="">backend/utils/toolHelpers/workspaceCollectionRouter.js</code></p>
+<pre><code class="language-js">import { getEmbeddingMeta } from "../openAi/models.js";
+import { resolveCollectionName } from "../vectordatabases/utils/dimensionGuard.js";
+
+/**
+ * Returns { legacyName, newName, readTargetName }
+ * Policy: LEGACY -&gt; legacy; NEW -&gt; new; DUAL -&gt; legacy until progress 100, else new.
+ */
+export function resolveWorkspaceReadTargets({ baseName, workspace }) {
+  const { id: modelId, dim } = getEmbeddingMeta(workspace.embeddingModel);
+  const legacyName = baseName; // your current/legacy collection naming
+  const newName = resolveCollectionName(baseName, modelId, dim);
+
+  let readTargetName = legacyName;
+  if (workspace.embeddingReadPath === "NEW") readTargetName = newName;
+  if (workspace.embeddingReadPath === "DUAL" &amp;&amp; (workspace.backfillProgress ?? 0) &gt;= 100) {
+    readTargetName = newName;
+  }
+  return { legacyName, newName, readTargetName, dim, modelId };
+}
+
+/** Throw if cross-workspace search mixes dimensions/providers/metrics. Call this early. */
+export function assertCrossWorkspaceCompatibility(workspaces, { provider, metric }) {
+  const dims = new Set(workspaces.map(w =&gt; w.embeddingDimension || 1536));
+  if (dims.size &gt; 1) throw new Error("Cross-workspace search requires matching embedding dimensions.");
+  // If you track provider/metric per workspace, add checks here; otherwise enforce at API layer.
+}
+</code></pre>
+<p><strong>Edit:</strong> Wherever cross-workspace search is implemented (e.g., <code inline="">backend/utils/toolHelpers/workspaceSimilaritySearch.js</code> and <code inline="">backend/utils/search/**</code>), call <code inline="">assertCrossWorkspaceCompatibility</code> and use <code inline="">resolveWorkspaceReadTargets</code> to choose the read collection.</p>
+<hr>
+<h2>7) PARALLEL COLLECTION ENSURER + BACKFILL SKELETON</h2>
+<p><strong>Add:</strong> <code inline="">backend/utils/toolHelpers/createParallelCollections.js</code></p>
+<pre><code class="language-js">import { getEmbeddingMeta } from "../openAi/models.js";
+import { getOrCreateChromaCollectionForWorkspace } from "../vectordatabases/providers/chroma/index.js";
+import { getOrCreatePineconeIndexForWorkspace } from "../vectordatabases/providers/pinecone/index.js";
+import { getOrCreateQdrantCollectionForWorkspace } from "../vectordatabases/providers/qdrant/index.js";
+import { getOrCreateWeaviateClassForWorkspace } from "../vectordatabases/providers/weaviate/index.js";
+
+export async function ensureParallelCollections({ provider, client, baseName, workspace }) {
+  const { id, dim } = getEmbeddingMeta(workspace.embeddingModel);
+  switch (provider) {
+    case "chroma":   return getOrCreateChromaCollectionForWorkspace({ client, baseName, workspace });
+    case "pinecone": return getOrCreatePineconeIndexForWorkspace({ pc: client, baseName, workspace });
+    case "qdrant":   return getOrCreateQdrantCollectionForWorkspace({ qdrant: client, baseName, workspace });
+    case "weaviate": return getOrCreateWeaviateClassForWorkspace({ weaviate: client, baseName, workspace });
+    default: throw new Error(`Unsupported provider "${provider}"`);
+  }
+}
+</code></pre>
+<p><strong>Add:</strong> <code inline="">workers/functions/runReembeddingBackfill/index.js</code> (skeleton; wire to your job runner)</p>
+<pre><code class="language-js">// Adjust import style to match workers
+import { embedTextForWorkspace } from "../../../backend/utils/openAi/index.js";
+
+const THROTTLE_PER_MIN = Number(process.env.EMBEDDINGS_MIGRATION_THROTTLE_PER_MINUTE || 120);
+
+export async function runReembeddingBackfill(workspace, { listDocs, upsertNew, updateProgress, onDone }) {
+  const docs = await listDocs(workspace.id);
+  let done = 0;
+
+  for (const d of docs) {
+    const { vector } = await embedTextForWorkspace({ workspace, input: d.content });
+    await upsertNew({ workspace, id: d.id, values: vector, metadata: d.meta });
+    done++;
+    if (done % THROTTLE_PER_MIN === 0) await new Promise(r =&gt; setTimeout(r, 60_000));
+    const pct = Math.floor((done * 100) / docs.length);
+    await updateProgress(workspace.id, pct);
+  }
+  await onDone?.(workspace.id);
+}
+</code></pre>
+<hr>
+<h2>8) POST-MIGRATE DEFAULTING SCRIPT</h2>
+<p><strong>Add:</strong> <code inline="">backend/scripts/post_migrate_seed_embeddings.js</code></p>
+<pre><code class="language-js">// Run once after Prisma migrate to default legacy rows.
+import { PrismaClient } from "@prisma/client";
+const prisma = new PrismaClient();
+
+async function main() {
+  // Adjust model/table name to your schema
+  await prisma.organizationWorkspace.updateMany({
+    data: {
+      embeddingModel: "text-embedding-ada-002",
+      embeddingDimension: 1536,
+      embeddingReadPath: "DUAL",
+    },
+    where: {
+      OR: [
+        { embeddingModel: null },
+        { embeddingDimension: null },
+      ],
+    },
+  });
+  console.log("Seeded legacy workspaces with Ada/1536 and DUAL read path.");
+}
+main().finally(() =&gt; prisma.$disconnect());
+</code></pre>
+<blockquote>
+<p>If your Prisma model is named differently, select it accordingly.</p>
+</blockquote>
+<hr>
+<h2>9) ENV &amp; DOCS</h2>
+<p><strong>Edit (append):</strong> root <code inline="">.env.example</code></p>
+<pre><code>EMBEDDINGS_DEFAULT_MODEL=text-embedding-ada-002
+EMBEDDINGS_MIGRATION_THROTTLE_PER_MINUTE=120
+</code></pre>
+<p><strong>Add:</strong> <code inline="">docs/migration-embeddings.md</code> with the operator notes and cutover steps (create file; include the overview, provider rules, read-path semantics, backfill, retention, rollback).</p>
+<hr>
+<h2>10) PARALLEL DOCKER STACK</h2>
+<p><strong>Add:</strong> <code inline="">docker/docker-compose.3011.yml</code><br>
+Mirror your existing compose but change container names and host ports; keep the <strong>container</strong> ports identical to the original so app code needs no changes. Use a <strong>distinct DB volume</strong>.</p>
+<pre><code class="language-yaml">version: "3.9"
+
+services:
+  db-3011:
+    container_name: vectoradmin-db-3011
+    image: postgres:15
+    environment:
+      POSTGRES_DB: vectoradmin
+      POSTGRES_USER: vectoradmin
+      POSTGRES_PASSWORD: vectoradmin
+    volumes:
+      - vectoradmin-db-data-3011:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  backend-3011:
+    container_name: vectoradmin-backend-3011
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: backend
+    environment:
+      NODE_ENV: development
+      PORT: 3001                 # keep internal port same as original
+      DATABASE_URL: postgresql://vectoradmin:vectoradmin@db-3011:5432/vectoradmin
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      EMBEDDINGS_DEFAULT_MODEL: text-embedding-ada-002
+    depends_on:
+      db-3011:
+        condition: service_healthy
+    ports:
+      - "3010:3001"              # host:container
+    volumes:
+      - ../backend:/app/backend
+      - ../workers:/app/workers
+      - ../document-processor:/app/document-processor
+      - ../docker:/app/docker
+    command: ["bash", "-lc", "node backend/index.js"]
+
+  workers-3011:
+    container_name: vectoradmin-workers-3011
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: workers
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://vectoradmin:vectoradmin@db-3011:5432/vectoradmin
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      EMBEDDINGS_DEFAULT_MODEL: text-embedding-ada-002
+    depends_on:
+      backend-3011:
+        condition: service_started
+    volumes:
+      - ../workers:/app/workers
+      - ../backend:/app/backend
+    command: ["bash", "-lc", "node workers/index.js"]
+
+  document-processor-3011:
+    container_name: vectoradmin-docproc-3011
+    build:
+      context: ..
+    environment:
+      NODE_ENV: development
+      BACKEND_URL: http://backend-3011:3001
+    depends_on:
+      backend-3011:
+        condition: service_started
+    volumes:
+      - ../document-processor:/app/document-processor
+    command: ["bash", "-lc", "python document-processor/api.py"]
+
+  frontend-3011:
+    container_name: vectoradmin-frontend-3011
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: frontend
+    environment:
+      VITE_API_BASE_URL: http://localhost:3010
+      NODE_ENV: development
+    ports:
+      - "3011:3001"              # host:container; keep right side same as original
+    depends_on:
+      backend-3011:
+        condition: service_started
+    volumes:
+      - ../frontend:/app/frontend
+    command: ["bash", "-lc", "yarn --cwd frontend dev --host 0.0.0.0 --port 3001"]
+
+volumes:
+  vectoradmin-db-data-3011:
+</code></pre>
+<p><strong>Add helper scripts:</strong></p>
+<p><code inline="">scripts/up-3011.ps1</code></p>
+<pre><code class="language-powershell">param([switch]$Rebuild)
+$compose = "docker\docker-compose.3011.yml"
+if ($Rebuild) { docker compose -f $compose up -d --build } else { docker compose -f $compose up -d }
+Write-Host "UI:  http://localhost:3011"
+Write-Host "API: http://localhost:3010"
+</code></pre>
+<p><code inline="">scripts/down-3011.ps1</code></p>
+<pre><code class="language-powershell">$compose = "docker\docker-compose.3011.yml"
+docker compose -f $compose down
+</code></pre>
+<hr>
+<h2>11) CROSS-WORKSPACE SEARCH UI SAFEGUARD (MINIMAL)</h2>
+<ul>
+<li>
+<p>In the page that provides “search across workspaces” (check <code inline="">frontend/src/pages/**</code>), gate the action if selected workspaces do not share the same <code inline="">embeddingDimension</code>. Show a tooltip:<br>
+<em>“Cross-workspace search only supports workspaces with the same embedding dimension; choose workspaces that all use 1536 or all use 3072.”</em></p>
+</li>
+<li>
+<p>Show current workspace model + dimension on the relevant settings screen.</p>
+</li>
+</ul>
+<p>(Reuse the API error message if the backend rejects mixed dimensions.)</p>
+<hr>
+<h2>12) ACCEPTANCE CRITERIA (Copilot, verify before finishing)</h2>
+<ul>
+<li>
+<p>Schema compiles: <code inline="">npx prisma generate</code> from <code inline="">backend/</code> succeeds.</p>
+</li>
+<li>
+<p>All new files created and imported with the repo’s module style.</p>
+</li>
+<li>
+<p>Providers expose the new <code inline="">getOrCreate*ForWorkspace</code> functions without breaking existing exports.</p>
+</li>
+<li>
+<p>Build works in both stacks (original compose unchanged; new compose up at <strong>:3011/:3010</strong>).</p>
+</li>
+<li>
+<p>No changes to <code inline="">.env.local</code> or any secret files are committed.</p>
+</li>
+<li>
+<p>Lint/test (if present) pass.</p>
+</li>
+</ul>
+<hr>
+<h2>13) COMMIT</h2>
+<p>Create one commit:</p>
+<pre><code>feat(embeddings): per-workspace model+dimension, read-path, provider guards; parallel :3011/:3010 stack; post-migrate defaults; backfill skeleton; docs
+</code></pre>
+<p>Include only the files listed above and any minimal import lines you had to add.</p>
+<hr>
+<h2>14) OPERATOR COMMANDS (for humans after Copilot’s changes)</h2>
+<pre><code class="language-powershell"># 1) Install &amp; generate prisma
+cd backend
+yarn install
+npx prisma migrate dev -n "workspace_embedding_fields"
+node ..\backend\scripts\post_migrate_seed_embeddings.js
+
+# 2) Bring up validation stack (leaves :3001 alone)
+cd ..
+scripts\up-3011.ps1 -Rebuild
+# UI http://localhost:3011  API http://localhost:3010
+
+# 3) Tear down when done
+scripts\down-3011.ps1
+</code></pre>
+<hr>
+<p><strong>Notes for Copilot</strong></p>
+<ul>
+<li>
+<p>If a file you edit is CommonJS, replace <code inline="">import ... from</code> with <code inline="">const ... = require(...)</code> and <code inline="">module.exports = ...</code> as needed.</p>
+</li>
+<li>
+<p>Keep feature-flag defaults non-disruptive: existing workspaces stay Ada/1536, <code inline="">DUAL</code> read-path, legacy reads until <code inline="">backfillProgress === 100</code>.</p>
+</li>
+<li>
+<p>Do not modify production compose or ports; only add the new <code inline="">docker-compose.3011.yml</code> and scripts.</p>
+</li>
+</ul></body></html><!--EndFragment-->
+</bo

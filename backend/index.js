@@ -38,6 +38,8 @@ authenticationEndpoints(apiRouter);
 systemEndpoints(apiRouter);
 v1Endpoints(apiRouter);
 
+app.get('/health', function (_, res) { res.status(200).json({ ok: true, ts: Date.now() }); });
+
 if (process.env.NODE_ENV !== "development") {
   app.use(
     express.static(path.resolve(__dirname, "public"), { extensions: ["js"] })

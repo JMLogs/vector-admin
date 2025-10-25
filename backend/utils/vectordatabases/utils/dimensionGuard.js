@@ -1,4 +1,5 @@
 // Shared helpers for naming and dimension checks (CJS)
+const crypto = require("crypto");
 const { getEmbeddingMeta } = require("../../openAi/models");
 
 // Namespaces/collections are scoped by model + dimension to avoid mixing
@@ -20,4 +21,9 @@ function requireDimensionOrThrow(actual, expected, where) {
   }
 }
 
-module.exports = { resolveCollectionName, assertVectorLength, requireDimensionOrThrow, getEmbeddingMeta };
+function vectorIdWithModelTag({ docId, fragment, modelId }) {
+  const frag = fragment || crypto.randomUUID();
+  return `${docId}:${frag}:${modelId}`;
+}
+
+module.exports = { resolveCollectionName, assertVectorLength, requireDimensionOrThrow, getEmbeddingMeta, vectorIdWithModelTag };
