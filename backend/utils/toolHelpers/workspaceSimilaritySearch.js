@@ -6,6 +6,7 @@ const { OrganizationWorkspace } = require("../../models/organizationWorkspace");
 const { reqBody } = require("../http");
 const { selectConnector } = require("../vectordatabases/providers");
 const { promptToVector } = require("./utils");
+const { embedTextForWorkspace } = require("../openAi");
 const { resolveWorkspaceReadTargets, assertCrossWorkspaceCompatibility } = require("./workspaceCollectionRouter");
 
 async function workspaceSimilaritySearch(user, request, response) {
@@ -40,20 +41,23 @@ async function workspaceSimilaritySearch(user, request, response) {
     return;
   }
 
-  const { queryVector, error } = await promptToVector(input, inputType);
+  let queryVector = null; let error = null;
+  if (inputType === "vector") {
+    queryVector = typeof input === "string" ? JSON.parse(input) : input;
+  } else {
+    try {
+      const { vector } = await embedTextForWorkspace({ workspace, input });
+      queryVector = vector;
+    } catch (e) {
+      error = e?.message || String(e);
+    }
+  }
   if (error) {
-    response.status(200).json({
-      results: [],
-      error,
-    });
+    response.status(200).json({ results: [], error });
     return;
   }
-
   if (!queryVector || queryVector?.length === 0) {
-    response.status(200).json({
-      results: [],
-      error: "Failed to embed or parse input data.",
-    });
+    response.status(200).json({ results: [], error: "Failed to embed or parse input data." });
     return;
   }
 

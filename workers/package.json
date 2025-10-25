@@ -9,7 +9,8 @@
   "scripts": {
     "dev": "NODE_ENV=development nodemon --trace-warnings index.js",
     "start": "NODE_ENV=production node index.js",
-    "lint": "yarn prettier --write ./utils ./functions"
+    "lint": "yarn prettier --write ./utils ./functions",
+    "backfill:once": "node functions/runReembeddingBackfill"
   },
   "private": false,
   "devDependencies": {
